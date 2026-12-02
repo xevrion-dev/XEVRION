@@ -5877,7 +5877,8 @@ do
 	local UNCONFIRMED_PAUSE = 20 -- pause if the spawned toy could not be found
 	local TILT = Vector3.new(90, 0, 0) -- shuriken rotation in degrees (X, Y, Z): it spawns lying flat, 90 on X makes it stand up
 	local BODY_RANGE = 2.5   -- how close to your torso the toy must be (studs)
-	local BACK_OFFSET = 0.8  -- how far behind the torso center the shuriken sits (studs, 0 = center)
+	local BACK_OFFSET = 0.3  -- how far behind the torso center the shuriken sits (studs, 0 = center)
+	local PIN_MAX = 60        -- the shuriken is kept on your body while it is within this distance
 	local NEAR_DIST = 40      -- a shuriken farther than this from your body does not count
 	local FREEZE_MAX = 12     -- the character is never held longer than this (seconds)
 
@@ -6003,6 +6004,7 @@ do
 	local ON_BODY = 6          -- a toy this close to your torso counts as "on your body"
 	local ignored = {}         -- toys that could not be moved (skipped, a new one is spawned)
 	local attachFails = 0
+	local pinned = nil        -- the shuriken that is kept stuck to your body every frame
 	local frozen = false
 	local freezeToken = 0
 
@@ -6330,6 +6332,7 @@ do
 
 				if key == "ak_active" then
 					attachFails = 0
+					pinned = myToy
 
 					setState(key, THEME.Accent)
 				else
@@ -6368,6 +6371,7 @@ do
 		if not hum or not root or hum.Health <= 0 then
 			aliveSince = nil
 			myToy = nil
+			pinned = nil
 			frozen = false
 
 			if not busy then
@@ -6427,6 +6431,42 @@ do
 		end
 	end
 
+	-- keep the shuriken stuck to your body every frame (it follows you and cannot snap back)
+	FX.conn(RunService.Heartbeat, function()
+		local t = pinned
+
+		if not enabled or not t then
+			return
+		end
+
+		if not toyExists(t) then
+			pinned = nil
+
+			return
+		end
+
+		local part = toyPart(t)
+		local char = LP.Character
+		local r = char and char:FindFirstChild("HumanoidRootPart")
+
+		if not part or not r then
+			return
+		end
+
+		-- the game locked it again, or it is far away: stop pinning, the check loop will fix it
+		if part.Anchored or (part.Position - r.Position).Magnitude > PIN_MAX then
+			pinned = nil
+
+			return
+		end
+
+		pcall(function()
+			part.AssemblyLinearVelocity = Vector3.zero
+			part.AssemblyAngularVelocity = Vector3.zero
+			t:PivotTo(r.CFrame * CFrame.new(0, 0, BACK_OFFSET) * CFrame.Angles(math.rad(TILT.X), math.rad(TILT.Y), math.rad(TILT.Z)))
+		end)
+	end)
+
 	task.spawn(function()
 		while not FX.dead do
 			task.wait(CHECK_EVERY)
@@ -6453,6 +6493,8 @@ do
 			setState("ak_wait", THEME.Warn)
 		else
 			-- never leave the character frozen when turning OFF
+			pinned = nil
+
 			unfreeze()
 
 			setState("ak_off", THEME.Muted)
