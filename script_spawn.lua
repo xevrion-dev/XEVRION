@@ -1689,8 +1689,11 @@ do
 			ak_off = "Status: OFF",
 			ak_wait = "Status: waiting for your character...",
 			ak_spawning = "Status: placing the shuriken...",
+			ak_attach = "Status: moving the shuriken into your body...",
 			ak_active = "Status: ACTIVE (shuriken is on you)",
 			ak_fail = "Status: could not confirm the toy, retrying soon...",
+			ak_far = "Status: toy spawned but could not be moved into your body.",
+			ak_locked = "Status: toy is locked (anchored). Grab remote did not unlock it.",
 			ak_noremote = "Status: spawn remote not found in this game.",
 			card_hudedit = "HUD EDITOR",
 			he_hint = "Tap EDIT HUD, then drag any HUD element to move it. Use - / + to resize it.",
@@ -1716,8 +1719,11 @@ do
 			ak_off = "Status: MATI",
 			ak_wait = "Status: menunggu karakter...",
 			ak_spawning = "Status: memasang shuriken...",
+			ak_attach = "Status: memindahkan shuriken ke badan...",
 			ak_active = "Status: AKTIF (shuriken ada di badan)",
 			ak_fail = "Status: toy belum terkonfirmasi, mencoba lagi sebentar...",
+			ak_far = "Status: toy muncul tapi tidak bisa dipindah ke badan.",
+			ak_locked = "Status: toy terkunci (anchored). Remote grab tidak membukanya.",
 			ak_noremote = "Status: remote spawn tidak ditemukan di game ini.",
 			card_hudedit = "HUD EDITOR",
 			he_hint = "Tekan ATUR HUD, lalu geser elemen HUD untuk memindahkannya. Pakai - / + untuk mengubah ukuran.",
@@ -5869,7 +5875,11 @@ do
 	local ALIVE_DELAY = 1.5   -- wait after respawn before placing the toy
 	local RETRY_DELAY = 3     -- minimum time between two spawn tries
 	local UNCONFIRMED_PAUSE = 20 -- pause if the spawned toy could not be found
+	local TILT = Vector3.new(90, 0, 0) -- shuriken rotation in degrees (X, Y, Z): it spawns lying flat, 90 on X makes it stand up
+	local BODY_RANGE = 2.5   -- how close to your torso the toy must be (studs)
+	local BACK_OFFSET = 0.8  -- how far behind the torso center the shuriken sits (studs, 0 = center)
 	local NEAR_DIST = 40      -- a shuriken farther than this from your body does not count
+	local FREEZE_MAX = 12     -- the character is never held longer than this (seconds)
 
 	local enabled = false
 	local myToy = nil
@@ -5990,32 +6000,58 @@ do
 		return nil
 	end
 
-	-- is this toy close to your body? (an old shuriken left far away does not count)
-	local function nearBody(t)
-		local char = LP.Character
-		local root = char and char:FindFirstChild("HumanoidRootPart")
+	local ON_BODY = 6          -- a toy this close to your torso counts as "on your body"
+	local ignored = {}         -- toys that could not be moved (skipped, a new one is spawned)
+	local attachFails = 0
+	local frozen = false
+	local freezeToken = 0
 
-		if not root or not t then
-			return false
-		end
-
-		local part = t.PrimaryPart or t:FindFirstChildWhichIsA("BasePart", true)
-
-		return part ~= nil and (part.Position - root.Position).Magnitude <= NEAR_DIST
+	local function toyExists(t)
+		return t ~= nil and t.Parent ~= nil and t:IsDescendantOf(workspace)
 	end
 
-	-- find a shuriken of yours that is on your body
+	local function toyPart(t)
+		return t and (t.PrimaryPart or t:FindFirstChildWhichIsA("BasePart", true))
+	end
+
+	local function distToBody(t)
+		local char = LP.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		local part = toyPart(t)
+
+		if not root or not part then
+			return math.huge
+		end
+
+		return (part.Position - root.Position).Magnitude
+	end
+
+	local function toyOnBody(t)
+		return toyExists(t) and distToBody(t) <= ON_BODY
+	end
+
+	-- nearest shuriken of yours (within NEAR_DIST) that is not marked as unusable
 	local function adoptExisting()
+		local best, bestDist = nil, NEAR_DIST
+
 		for _, c in ipairs(workspace:GetChildren()) do
 			if string.find(c.Name, LP.Name, 1, true) and string.find(c.Name, "Spawned", 1, true) then
 				for _, t in ipairs(c:GetChildren()) do
-					if t.Name == TOY_NAME and nearBody(t) then
-						myToy = t
+					if t.Name == TOY_NAME and not ignored[t] then
+						local d = distToBody(t)
 
-						return true
+						if d <= bestDist then
+							best, bestDist = t, d
+						end
 					end
 				end
 			end
+		end
+
+		if best then
+			myToy = best
+
+			return true
 		end
 
 		return false
@@ -6040,26 +6076,220 @@ do
 		end
 	end)
 
-	local function toyAlive()
-		return myToy ~= nil and myToy.Parent ~= nil and myToy:IsDescendantOf(workspace) and nearBody(myToy)
+	-- hold the character still and upright while the shuriken is being placed
+	local function freeze()
+		local char = LP.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+
+		if not root then
+			return
+		end
+
+		local pos = root.Position
+		local look = root.CFrame.LookVector
+		local flat = Vector3.new(look.X, 0, look.Z)
+
+		if flat.Magnitude < 0.01 then
+			flat = Vector3.new(0, 0, -1)
+		end
+
+		pcall(function()
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
+			root.CFrame = CFrame.lookAt(pos, pos + flat.Unit)
+			root.Anchored = true
+		end)
+
+		frozen = true
+		freezeToken += 1
+
+		-- safety: never keep the character stuck
+		local myToken = freezeToken
+
+		task.delay(FREEZE_MAX, function()
+			if frozen and freezeToken == myToken then
+				local c = LP.Character
+				local r = c and c:FindFirstChild("HumanoidRootPart")
+
+				if r then
+					pcall(function()
+						r.Anchored = false
+					end)
+				end
+
+				frozen = false
+			end
+		end)
 	end
 
-	local function placeToy()
+	local function unfreeze()
+		if not frozen then
+			return
+		end
+
+		frozen = false
+
+		local char = LP.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+
+		if root then
+			pcall(function()
+				root.Anchored = false
+			end)
+		end
+	end
+
+	-- the game spawns toys anchored; grabbing makes them yours (unanchored).
+	-- returns: unlocked, usedGrabLine, part
+	local function unlockToy()
+		if not toyExists(myToy) then
+			return false, false, nil
+		end
+
+		local part = toyPart(myToy)
+
+		if not part then
+			return false, false, nil
+		end
+
+		if not part.Anchored then
+			return true, false, part
+		end
+
+		local ge = game:GetService("ReplicatedStorage"):FindFirstChild("GrabEvents")
+
+		if not ge then
+			return false, false, part
+		end
+
+		local function waitFree(ticks)
+			for _ = 1, ticks do
+				if not part.Parent then
+					return false
+				end
+
+				if not part.Anchored then
+					return true
+				end
+
+				task.wait(0.1)
+			end
+
+			return false
+		end
+
+		-- try 1: take ownership
+		local setOwner = ge:FindFirstChild("SetNetworkOwner")
+
+		if setOwner then
+			pcall(function()
+				setOwner:FireServer(part, part.CFrame)
+			end)
+
+			if waitFree(10) then
+				return true, false, part
+			end
+		end
+
+		-- try 2: start a real grab (it is released again after the toy is moved)
+		local line = ge:FindFirstChild("CreateGrabLine")
+
+		if line then
+			pcall(function()
+				line:FireServer(part, part.CFrame)
+			end)
+
+			if waitFree(15) then
+				return true, true, part
+			end
+
+			local destroy = ge:FindFirstChild("DestroyGrabLine")
+
+			if destroy then
+				pcall(function()
+					destroy:FireServer(part)
+				end)
+			end
+		end
+
+		return false, false, part
+	end
+
+	-- grab the toy, move it into the torso (tilted), then let go. returns a status key
+	local function attachToy()
+		local unlocked, usedLine, grabPart = unlockToy()
+		local near = false
+
+		if unlocked then
+			for _ = 1, 4 do
+				local c = LP.Character
+				local r = c and c:FindFirstChild("HumanoidRootPart")
+
+				if not r or not toyExists(myToy) then
+					break
+				end
+
+				local target = r.CFrame * CFrame.new(0, 0, BACK_OFFSET) * CFrame.Angles(math.rad(TILT.X), math.rad(TILT.Y), math.rad(TILT.Z))
+
+				pcall(function()
+					myToy:PivotTo(target)
+				end)
+
+				task.wait(0.3)
+
+				local okPos, tp = pcall(function()
+					return myToy:GetPivot().Position
+				end)
+
+				if okPos and tp and (tp - r.Position).Magnitude <= BODY_RANGE then
+					near = true
+
+					break
+				end
+			end
+		end
+
+		if usedLine and grabPart then
+			local geR = game:GetService("ReplicatedStorage"):FindFirstChild("GrabEvents")
+			local destroy = geR and geR:FindFirstChild("DestroyGrabLine")
+
+			if destroy then
+				pcall(function()
+					destroy:FireServer(grabPart)
+				end)
+			end
+		end
+
+		if near then
+			return "ak_active"
+		elseif not unlocked then
+			return "ak_locked"
+		end
+
+		return "ak_far"
+	end
+
+	-- needSpawn = true: spawn a new shuriken first. false: bring the existing one to your body.
+	local function runCycle(needSpawn)
 		busy = true
 		lastTry = os.clock()
 
-		setState("ak_spawning", THEME.Warn)
+		setState(needSpawn and "ak_spawning" or "ak_attach", THEME.Warn)
 
 		task.spawn(function()
-			local rf = getRemote()
+			local rf = nil
 
-			if not rf then
-				setState("ak_noremote", THEME.Danger)
+			if needSpawn then
+				rf = getRemote()
 
-				pausedUntil = os.clock() + UNCONFIRMED_PAUSE
-				busy = false
+				if not rf then
+					setState("ak_noremote", THEME.Danger)
 
-				return
+					pausedUntil = os.clock() + UNCONFIRMED_PAUSE
+					busy = false
+
+					return
+				end
 			end
 
 			local char = LP.Character
@@ -6071,27 +6301,60 @@ do
 				return
 			end
 
-			pendingSince = os.clock()
+			-- stand still and upright until the shuriken is on your body
+			freeze()
 
-			-- spawn exactly at your body position
-			pcall(function()
-				rf:InvokeServer(TOY_NAME, root.CFrame, Vector3.new(0, root.Orientation.Y, 0))
-			end)
+			if needSpawn then
+				pendingSince = os.clock()
 
-			task.wait(1)
+				-- spawn the same way the game menu does (in front of you), then move it into your body
+				local camPart = char:FindFirstChild("CamPart")
+				local aim = camPart and camPart.CFrame or root.CFrame
+				local rotY = camPart and camPart.Orientation.Y or root.Orientation.Y
 
-			if not toyAlive() then
-				adoptExisting()
+				pcall(function()
+					rf:InvokeServer(TOY_NAME, aim, Vector3.new(0, rotY, 0))
+				end)
+
+				task.wait(1)
+
+				if not toyExists(myToy) or ignored[myToy] then
+					myToy = nil
+
+					adoptExisting()
+				end
 			end
 
-			if toyAlive() then
-				setState("ak_active", THEME.Accent)
+			if toyExists(myToy) then
+				local key = attachToy()
+
+				if key == "ak_active" then
+					attachFails = 0
+
+					setState(key, THEME.Accent)
+				else
+					attachFails += 1
+
+					setState(key, THEME.Warn)
+
+					pausedUntil = os.clock() + 5
+
+					-- this toy cannot be used: skip it so a fresh one gets spawned next time
+					if attachFails >= 3 then
+						ignored[myToy] = true
+						myToy = nil
+						attachFails = 0
+						pausedUntil = os.clock() + 1
+					end
+				end
 			else
-				-- not confirmed: wait longer so toys are not spawned over and over
+				-- not found: wait longer so toys are not spawned over and over
 				setState("ak_fail", THEME.Danger)
 
 				pausedUntil = os.clock() + UNCONFIRMED_PAUSE
 			end
+
+			unfreeze()
 
 			busy = false
 		end)
@@ -6105,6 +6368,7 @@ do
 		if not hum or not root or hum.Health <= 0 then
 			aliveSince = nil
 			myToy = nil
+			frozen = false
 
 			if not busy then
 				setState("ak_wait", THEME.Warn)
@@ -6125,27 +6389,42 @@ do
 			return
 		end
 
-		if toyAlive() then
-			if not busy and statusKey ~= "ak_active" then
+		if busy then
+			return
+		end
+
+		-- shuriken is on your body: all good
+		if toyOnBody(myToy) then
+			if statusKey ~= "ak_active" then
 				setState("ak_active", THEME.Accent)
 			end
 
 			return
 		end
 
-		myToy = nil
+		-- tracked toy gone: look for another one of yours near you
+		if not toyExists(myToy) or ignored[myToy] then
+			myToy = nil
 
-		if adoptExisting() then
+			adoptExisting()
+		end
+
+		-- an adopted toy might already be on your body
+		if toyOnBody(myToy) then
 			setState("ak_active", THEME.Accent)
 
 			return
 		end
 
-		if busy or os.clock() < pausedUntil or os.clock() - lastTry < RETRY_DELAY then
+		if os.clock() < pausedUntil or os.clock() - lastTry < RETRY_DELAY then
 			return
 		end
 
-		placeToy()
+		if toyExists(myToy) then
+			runCycle(false) -- exists but not on your body: bring it
+		else
+			runCycle(true) -- nothing left: spawn a new one
+		end
 	end
 
 	task.spawn(function()
@@ -6168,9 +6447,14 @@ do
 			pausedUntil = 0
 			aliveSince = nil
 			myToy = nil
+			attachFails = 0
+			ignored = {}
 
 			setState("ak_wait", THEME.Warn)
 		else
+			-- never leave the character frozen when turning OFF
+			unfreeze()
+
 			setState("ak_off", THEME.Muted)
 		end
 	end)
